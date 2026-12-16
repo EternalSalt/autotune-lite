@@ -60,7 +60,7 @@ public:
     bool keyPressed (const juce::KeyPress&) override;
 
 private:
-    enum class DragMode { none, moveNotes, rubberBand };
+    enum class DragMode { none, moveNotes, resizeEnd, rubberBand };
 
     void timerCallback() override;
 
@@ -72,11 +72,19 @@ private:
     float  yToPitch (float y) const;
     juce::Rectangle<float> noteRect (const atune::Note&) const;
     int    hitTest (const atune::NoteList&, juce::Point<float>) const;
+    int    hitTestRightEdge (const atune::NoteList&, juce::Point<float>) const;
     float  snapPitch (float midi) const;
+    double gridSeconds() const;
+    double snapSeconds (double seconds) const;
+    std::int64_t minNoteSamples() const;
+
+    void addNoteAt (juce::Point<float> pos);
+    void deleteSelected();
+    void editSelected (const std::function<void (atune::Note&)>& fn);
+    void commitUserEdit (std::shared_ptr<const atune::NoteList> list, bool pushUndo);
 
     void showContextMenu (juce::Point<float> pos);
     void applyMenuAction (int id, std::int64_t posSamples);
-    void editSelected (const std::function<void (atune::Note&)>& fn);
 
     AutoTuneLiteProcessor& processor;
 
@@ -92,6 +100,8 @@ private:
 
     DragMode dragMode = DragMode::none;
     float dragStartY = 0.0f;
+    float dragStartX = 0.0f;
+    std::int64_t dragNoteStart = 0;
     std::shared_ptr<const atune::NoteList> dragBase;
     bool didPushUndo = false;
     juce::Point<float> bandStart;

@@ -51,6 +51,8 @@ public:
     void detectAllNotes();              // rebuild every note from the captured pitch (discards edits)
     bool refreshNotesFromCapture();     // detect only what was just captured, keep other edits
     void snapAllNotesToScale();
+    void enterEditMode();               // switch Mode to Edit (notes drive the pitch)
+    void enterLiveMode();               // switch Mode to Live (scale snapping)
 
     int    currentKey() const;
     int    currentScaleMask() const;
@@ -69,6 +71,13 @@ private:
     void applyPendingEditState();
 
     atune::Engine engine;
+
+    // Transport fallback when the host gives no usable playhead (e.g. Stand-alone).
+    bool          sawHostTransport = false;
+    bool          lastHostPlaying  = false;
+    std::int64_t  localTimeline    = 0;
+    std::int64_t  lastHostTimeline = 0;
+
     std::atomic<float>* keyParam       = nullptr;
     std::atomic<float>* scaleParam     = nullptr;
     std::atomic<float>* retuneParam    = nullptr;

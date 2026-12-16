@@ -362,10 +362,22 @@ private:
             bool  active;
             if (note != nullptr)
             {
-                // EDIT: move the whole note to its target, and optionally also flatten drift inside it
-                const float offset = note->correct ? note->target - note->detected : 0.0f;
-                const float drift  = note->correct ? (note->detected - midi) * params.driftCorrection : 0.0f;
-                shift       = params.amount * (offset + drift) + params.transposeSemis;
+                if (note->correct && note->manual)
+                {
+                    // DRAWN NOTE: force the voice onto the drawn pitch, whatever was sung there.
+                    shift = params.amount * (note->target - midi) + params.transposeSemis;
+                }
+                else if (note->correct)
+                {
+                    // EDIT: move the whole note to its target, and optionally also flatten drift inside it
+                    const float offset = note->target - note->detected;
+                    const float drift  = (note->detected - midi) * params.driftCorrection;
+                    shift = params.amount * (offset + drift) + params.transposeSemis;
+                }
+                else
+                {
+                    shift = params.transposeSemis;      // bypassed note
+                }
                 shownTarget = note->target;
                 active      = (note->correct && params.amount > 0.0f) || params.transposeSemis != 0.0f;
             }

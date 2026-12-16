@@ -48,6 +48,7 @@ struct Note
     float detected     = 60.0f;  // median pitch that was actually sung (MIDI, fractional)
     float target       = 60.0f;  // where the note should land (MIDI, fractional)
     bool  correct      = true;   // false = leave this note untouched
+    bool  manual       = false;  // true = drawn in the piano roll; force the voice to `target`
 };
 
 struct NoteList
@@ -119,7 +120,9 @@ public:
     {
         lo = dirtyLo_.exchange (std::numeric_limits<std::int64_t>::max());
         hi = dirtyHi_.exchange (-1);
-        return hi >= 0 && lo <= hi;
+        if (lo == std::numeric_limits<std::int64_t>::max()) return false;
+        if (hi < lo) hi = lo;          // the low bound landed between the two exchanges: process it alone
+        return true;
     }
 
     void resetDirty()
@@ -146,10 +149,12 @@ public:
 private:
     void touch (std::int64_t f)
     {
-        auto lo = dirtyLo_.load (std::memory_order_relaxed);
-        while (f < lo && ! dirtyLo_.compare_exchange_weak (lo, f, std::memory_order_relaxed)) {}
+        // High bound first, then low bound: this lets takeDirtyRange() never lose a frame
+        // while the audio thread is appending new ones.
         auto hi = dirtyHi_.load (std::memory_order_relaxed);
         while (f > hi && ! dirtyHi_.compare_exchange_weak (hi, f, std::memory_order_relaxed)) {}
+        auto lo = dirtyLo_.load (std::memory_order_relaxed);
+        while (f < lo && ! dirtyLo_.compare_exchange_weak (lo, f, std::memory_order_relaxed)) {}
         auto mx = maxFrame_.load (std::memory_order_relaxed);
         while (f > mx && ! maxFrame_.compare_exchange_weak (mx, f, std::memory_order_relaxed)) {}
     }
@@ -347,6 +352,47 @@ inline void snapAllToScale (NoteList& list, int root, int mask12)
     for (auto& n : list.notes) n.target = quantiseToScale (n.detected, root, mask12);
 }
 
+// Add a note (normally drawn in the piano roll). Any existing note that overlaps it is
+// trimmed or split so the list stays sorted and non-overlapping. Fragments shorter than
+// `minLen` samples are dropped. Returns the index of the new note.
+inline int insertNote (NoteList& list, Note note, std::int64_t minLen)
+{
+    if (note.end - note.start < minLen) note.end = note.start + minLen;
+
+    std::vector<Note> keep;
+    keep.reserve (list.notes.size() + 2);
+    for (const auto& old : list.notes)
+    {
+        if (old.end <= note.start || old.start >= note.end)
+        {
+            keep.push_back (old);
+            continue;
+        }
+        if (old.start < note.start && note.start - old.start >= minLen)
+        {
+            Note left = old;
+            left.end = note.start;
+            keep.push_back (left);
+        }
+        if (old.end > note.end && old.end - note.end >= minLen)
+        {
+            Note right = old;
+            right.start = note.end;
+            keep.push_back (right);
+        }
+    }
+
+    keep.push_back (note);
+    std::sort (keep.begin(), keep.end(), [] (const Note& a, const Note& b) { return a.start < b.start; });
+    list.notes = std::move (keep);
+
+    for (int i = 0; i < (int) list.notes.size(); ++i)
+        if (list.notes[(size_t) i].start == note.start && list.notes[(size_t) i].end == note.end
+            && list.notes[(size_t) i].manual == note.manual)
+            return i;
+    return -1;
+}
+
 // Split the note under `pos` into two notes. Both halves keep the same target.
 inline bool splitNoteAt (NoteList& list, std::int64_t pos, const PitchTrack& track)
 {
@@ -380,6 +426,7 @@ inline bool mergeWithNext (NoteList& list, int i, const PitchTrack& track)
     m.detected = medianPitch (track, m.start, m.end, a.detected);
     m.target   = (b.end - b.start > a.end - a.start) ? b.target : a.target;
     m.correct  = a.correct || b.correct;
+    m.manual   = a.manual && b.manual;
 
     list.notes[(size_t) i] = m;
     list.notes.erase (list.notes.begin() + i + 1);

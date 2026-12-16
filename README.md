@@ -49,17 +49,26 @@ cmake --build build --config Release
 ## Workflow
 
 **A. You already have a recorded vocal**
-1. Route the vocal to a mixer track with the plugin. Mode = **Live**, Key/Scale = your song.
-2. Click **Capture** (it turns red), then play the project from before the vocal to after it.
-   The plugin is tuning live while it listens.
-3. Stop. Notes appear in the piano roll automatically ("auto-detect" runs when the pass ends).
-4. Switch **Mode to Edit**, adjust notes, press play. Your edits are what you hear.
+1. Put the plugin on the vocal track (mixer insert in FL Studio, audio effect on the track in Ableton).
+   Set Key/Scale = your song.
+2. Click **Capture** (it turns red). Capture switches to Live mode if needed, then play the project from
+   before the vocal to after it. The plugin tunes live while it listens, and notes appear in the piano roll
+   as the vocal is captured.
+3. Stop. Switch **Mode to Edit**, or simply drag a note: editing a note switches to Edit automatically.
+   Press play and adjust notes. Your edits are what you hear.
 
 **B. You are recording a new vocal**
-Mode = Live, **Capture** on, record as usual: you hear the live tuning, and the pitch is captured at the same
-time. Afterwards switch to Edit mode to polish.
+Click **Capture** and record as usual. Capture switches to Live mode if needed: you hear the live tuning, and
+notes appear in the piano roll during the pass. Afterwards drag a note (this switches to Edit mode) to polish.
+If capture is stopped by a host that does not call the plugin while stopped, notes already captured are still
+shown.
 
-**C. Just want live tuning**
+**C. You have no usable capture (or want to write the pitch curve by hand)**
+Switch Mode to Edit, then double-click an empty spot in the piano roll to add a note. Drag it up/down to set
+the pitch, drag its right edge to change its length, and play the project. Inside a drawn note the voice is
+forced to the drawn pitch, whatever was sung there.
+
+**D. Just want live tuning**
 Leave Mode on Live. Ignore the piano roll (the red dot on its keyboard shows the pitch you are singing right now).
 
 Edits are tied to the **host timeline**. If you move the audio clip in the playlist afterwards, the notes no
@@ -70,17 +79,22 @@ while Mode = Edit so playing back can never overwrite your edits.
 
 | Action | How |
 |---|---|
-| Move a note's pitch | Drag it up/down. Pick *Drag snaps: Semitone / Scale / Free (cents)* in the top bar. You hear it while dragging. |
+| Add a note | Double-click empty space. The note starts and ends on the time grid. A drawn note forces the voice to its pitch. |
+| Move a note's pitch | Drag it up/down. Pick *Drag snaps: Semitone / Scale / Free (cents)* in the top bar. You hear it while dragging. Editing a note switches to Edit mode. |
+| Change a note's length | Drag its right edge left or right. It stops at the next note. |
 | Fine nudge | Select, then Up/Down arrows (1 semitone), Shift+Up/Down (10 cents) |
 | Select | Click; Shift/Ctrl+click to add; drag on empty space for a box; Ctrl+A for all |
-| Correction on/off for a note | Double-click it, or Delete. Grey notes are left exactly as sung. |
+| Correction on/off for a note | Double-click it. Grey notes are left exactly as sung. |
+| Delete notes | Select, then Delete or Backspace, or use the right-click menu |
 | Split / merge / snap / reset | Right-click a note |
 | Undo / redo | Ctrl+Z, Ctrl+Y (or the buttons). A whole drag is one step. |
 | Zoom / scroll | Wheel = scroll time, Ctrl+wheel = zoom time, Shift+wheel = scroll pitch, Alt+wheel = zoom pitch, **Fit** button |
 | Playhead | Red line; **Follow playhead** keeps it in view |
 
 How to read a note: the solid block sits at the pitch it **will** be (target). A faint outline marks where it was
-actually sung. The thin blue line is the captured pitch curve.
+actually sung. A drawn note has no outline. The thin blue line is the captured pitch curve.
+
+Adding a drawn note over another note trims or splits the old note so notes never overlap.
 
 Buttons: **Detect Notes** rebuilds all notes from the captured pitch (throws away your edits; Undo brings them
 back). **Snap All To Scale** moves every target to the nearest note of the Key/Scale.
@@ -89,7 +103,7 @@ back). **Snap All To Scale** moves every target to the nearest note of the Key/S
 
 | Control | What it does |
 |---|---|
-| **Mode** | Live (scale snapping) or Edit (your notes). In Edit mode, anywhere without a note, or when the transport is stopped, the plugin falls back to Live tuning. |
+| **Mode** | Live (scale snapping) or Edit (your notes). In Edit mode, anywhere without a note, or when the transport is stopped, the plugin falls back to Live tuning. Dragging or adding a note switches to Edit automatically. |
 | **Key / Scale** | Notes allowed in Live mode, and the starting targets when notes are detected. |
 | **Retune** | Speed of pitch changes. `0 ms` = instant robotic effect, `15-40 ms` = pop, `100+` = subtle. In Edit mode it smooths the jumps between notes. |
 | **Amount** | 100 % full correction, 0 % none. |
@@ -102,8 +116,9 @@ back). **Snap All To Scale** moves every target to the nearest note of the Key/S
 * Latency about 35 ms (reported to FL Studio so recorded tracks line up). For live singing use direct monitoring;
   to reduce it raise `kMinPitchHz` at the top of `Source/AutoTuneCore.h`.
 * Tracks about 85 Hz - 1 kHz. Capture holds up to 20 minutes per instance.
-* Needs the host to report its playback position (FL Studio does for mixer effects). In the Standalone app there
-  is no host timeline, so Capture/Edit are unavailable there. The top bar says so when it happens.
+* Edits line up with the host timeline. If the host gives no playback position (for example the Standalone
+  app), the plugin uses its own local clock from the moment audio starts. Capture and Edit then work, but
+  notes line up only within that run, not with a host project timeline.
 * Edits are saved inside the FL project (notes and the captured pitch), and restored when you reopen it.
   The Capture button is deliberately not saved: it always starts off.
 * Corrections larger than about 7 semitones start to sound artificial. No formant control.
@@ -119,10 +134,10 @@ Verified by compiling and running tests (`tests/`, no JUCE needed):
   bypassed notes are untouched, drift correction 100 % vs 0 %, fallbacks to live tuning, block-size independence.
 * Processor logic (undo/redo, auto-detect, sample-rate change) was exercised against a small stand-in for JUCE.
 
-**Not verified:** the JUCE wrapper, the piano-roll drawing/mouse code and the CMake file have only been
-type-checked against that stand-in. They have never been compiled against real JUCE, and nothing has been loaded in FL
-Studio. Expect that a first build might need a small fix, and that mouse feel/layout could need tuning. Send me any
-compiler error or behaviour that feels wrong and I'll fix it.
+**Also checked:** the processor, editor and piano-roll sources (`PluginProcessor.cpp`, `PluginEditor.cpp`,
+`PianoRollComponent.cpp`) compile against real JUCE 8.0.4 on Linux. The full VST3 was not linked or loaded in FL
+Studio or Ableton here, and the mouse feel/layout was not viewed. Some first-build issues on Windows are still
+possible.
 
 Run the engine tests any time:
 ```

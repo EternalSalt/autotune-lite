@@ -82,6 +82,36 @@ static void testDetection()
 
     snapAllToScale (redone, 0, scaleMaskForIndex (1));
     check ("snap-all resets every target to the scale", redone.notes[0].target == 60.0f && redone.notes[1].target == 65.0f);
+
+    // inserting drawn notes: trim / split existing notes, stay sorted and non-overlapping
+    {
+        NoteList base;
+        Note a; a.start = 0; a.end = 1000; a.target = 60.0f; a.detected = 60.0f;
+        Note b; b.start = 2000; b.end = 3000; b.target = 64.0f; b.detected = 64.0f;
+        base.notes = { a, b };
+
+        Note drawn; drawn.start = 500; drawn.end = 2500; drawn.target = 69.0f; drawn.detected = 69.0f; drawn.manual = true;
+        const int at = insertNote (base, drawn, 100);
+        check ("insert note trims overlapping notes and stays sorted",
+               at == 1 && base.notes.size() == 3
+               && base.notes[0].start == 0 && base.notes[0].end == 500
+               && base.notes[1].start == 500 && base.notes[1].end == 2500 && base.notes[1].manual
+               && base.notes[2].start == 2500 && base.notes[2].end == 3000);
+
+        NoteList inside;
+        Note whole; whole.start = 0; whole.end = 1000; whole.target = 60.0f; whole.detected = 60.0f;
+        inside.notes = { whole };
+        Note middle; middle.start = 400; middle.end = 600; middle.target = 62.0f; middle.detected = 62.0f; middle.manual = true;
+        insertNote (inside, middle, 100);
+        check ("insert note inside another note splits it in two",
+               inside.notes.size() == 3 && inside.notes[0].end == 400 && inside.notes[1].manual
+               && inside.notes[2].start == 600 && inside.notes[2].end == 1000);
+
+        NoteList tiny = inside;
+        Note sliver; sliver.start = 620; sliver.end = 990; sliver.target = 67.0f; sliver.detected = 67.0f; sliver.manual = true;
+        insertNote (tiny, sliver, 100);
+        check ("tiny trimmed fragments are dropped", tiny.notes.size() == 3 && tiny.notes[2].start == 620 && tiny.notes[2].end == 990);
+    }
 }
 
 //------------------------------------------------------------------------------
@@ -241,6 +271,25 @@ static void testEndToEnd()
     auto sFlat = spread (out1, 0, 60.0), sKeep = spread (outKeep, 0, 60.0);
     std::snprintf (buf, sizeof buf, "vibrato spread: drift 100%% -> %.1f c,  drift 0%% -> %.1f c (mean %.2f)", sFlat[0], sKeep[0], sKeep[1]);
     check ("drift 100% flattens vibrato, 0% keeps it", sFlat[0] < 8.0 && sKeep[0] > 20.0 && std::abs (sKeep[1] - 60.0) < 0.08, buf);
+
+    // --- a note drawn by hand forces the voice to the drawn pitch, even with drift correction 0%
+    {
+        auto drawn = std::make_shared<NoteList>();
+        Note m;
+        m.start    = hostStart + (std::int64_t) (sr * (lead + noteLen + 0.2));
+        m.end      = m.start + (std::int64_t) (sr * 0.8);
+        m.target   = 66.0f;
+        m.detected = 60.0f;                    // deliberately "wrong" sung pitch
+        m.manual   = true;
+        drawn->notes.push_back (m);
+
+        Params mp = edit; mp.driftCorrection = 0.0f;
+        EditContext mctx; mctx.editMode = true; mctx.timelineValid = true; mctx.notes = drawn.get();
+        auto outM = runEngine (sr, vocal, mp, mctx, hostStart);
+        const double got = measureMidi (outM, noteMid (1) + (size_t) L, 4096, sr, 66.0);
+        std::snprintf (buf, sizeof buf, "drawn note -> %+.1f c from F#4 (drift corr 0%%)", (got - 66.0) * 100.0);
+        check ("drawn note forces the drawn pitch", std::abs (got - 66.0) < 0.06, buf);
+    }
 
     // --- fallbacks keep the plugin usable live
     EditContext emptyCtx; emptyCtx.editMode = true; emptyCtx.timelineValid = true;

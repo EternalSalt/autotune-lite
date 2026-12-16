@@ -77,6 +77,10 @@ void AutoTuneLiteProcessor::prepareToPlay (double sampleRate, int)
 
     const juce::ScopedLock sl (stateLock);
     currentSampleRate = sampleRate;
+    sawHostTransport = false;
+    lastHostPlaying  = false;
+    localTimeline    = 0;
+    lastHostTimeline = 0;
 
     const int hop = engine.hopSamples();
     const double oldSr = editSampleRate.load();
@@ -125,29 +129,74 @@ void AutoTuneLiteProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     }
 
     // Where is the host on its timeline?
-    bool playing = false, haveTimeline = false;
-    std::int64_t timeline = 0;
+    const int numSamples = buffer.getNumSamples();
+    bool hostPositionAvailable = false, hostPlayingFlag = false, hostTimelineAvailable = false;
+    std::int64_t hostTimeline = 0;
     if (auto* ph = getPlayHead())
     {
         const auto pos = ph->getPosition();
         if (pos)
         {
+            hostPositionAvailable = true;
             const auto& info = *pos;
-            playing = info.getIsPlaying();
-            const auto ts = info.getTimeInSamples();
-            const auto secs = info.getTimeInSeconds();
-            if (ts)
+            hostPlayingFlag = info.getIsPlaying();
+            if (const auto ts = info.getTimeInSamples())
             {
-                timeline = *ts;
-                haveTimeline = true;
+                hostTimeline = *ts;
+                hostTimelineAvailable = true;
             }
-            else if (secs)
+            else if (const auto secs = info.getTimeInSeconds())
             {
-                timeline = (std::int64_t) std::llround (*secs * getSampleRate());
-                haveTimeline = true;
+                hostTimeline = (std::int64_t) std::llround (*secs * getSampleRate());
+                hostTimelineAvailable = true;
             }
         }
     }
+
+    bool playing = false, haveTimeline = false;
+    std::int64_t timeline = 0;
+
+    if (hostPositionAvailable)
+    {
+        sawHostTransport = true;
+        playing = hostPlayingFlag;
+        haveTimeline = true;
+
+        if (hostTimelineAvailable)
+        {
+            timeline = hostTimeline;
+            lastHostTimeline = hostTimeline;
+            localTimeline = hostTimeline;
+        }
+        else if (playing)
+        {
+            if (! lastHostPlaying) localTimeline = lastHostTimeline;   // host plays but gives no sample position
+            timeline = localTimeline;
+        }
+        else
+        {
+            timeline = lastHostTimeline;
+        }
+        lastHostPlaying = playing;
+    }
+    else if (sawHostTransport)
+    {
+        // The host gave a transport earlier, but not for this block: treat it as stopped.
+        playing = false;
+        haveTimeline = true;
+        timeline = lastHostTimeline;
+        lastHostPlaying = false;
+    }
+    else
+    {
+        // No host transport at all (Stand-alone app, or a host without a playhead):
+        // run a local clock so that Capture and Edit still work.
+        playing = true;
+        haveTimeline = true;
+        timeline = localTimeline;
+    }
+    localTimeline = timeline + numSamples;
+
     hostPosition    = timeline;
     hostPlaying     = playing;
     hostHasTimeline = haveTimeline;
@@ -161,16 +210,18 @@ void AutoTuneLiteProcessor::processBlock (juce::AudioBuffer<float>& buffer, juce
     p.driftCorrection = driftParam->load() * 0.01f;
     engine.setParams (p);
 
+    auto currentTrack = getTrack();     // local copy keeps the track alive for this block
+
     atune::EditContext ctx;
     ctx.editMode             = modeParam->load() > 0.5f;
     ctx.capture              = captureArmed.load() && ! ctx.editMode;   // never re-capture (and so overwrite your edits) while editing
     ctx.timelineValid        = haveTimeline && playing;
     ctx.timelineAtBlockStart = timeline;
     ctx.notes                = audioNotes.get();
-    ctx.track                = track.get();
+    ctx.track                = currentTrack.get();
     engine.setEditContext (ctx);
 
-    engine.process (buffer.getArrayOfWritePointers(), buffer.getNumChannels(), buffer.getNumSamples());
+    engine.process (buffer.getArrayOfWritePointers(), buffer.getNumChannels(), numSamples);
 }
 
 //==============================================================================
@@ -251,14 +302,14 @@ void AutoTuneLiteProcessor::detectAllNotes()
 
 bool AutoTuneLiteProcessor::refreshNotesFromCapture()
 {
-    if (captureArmed.load() && hostPlaying.load() && modeParam->load() < 0.5f) return false;   // wait until the capture pass is over
-
+    // Notes are detected while capture is running (not only after stop), so a host that
+    // stops calling processBlock when the transport stops can never leave Capture stuck.
     auto tr = getTrack();
     std::int64_t lo = 0, hi = -1;
     if (tr == nullptr || ! tr->takeDirtyRange (lo, hi)) return false;
 
     auto list = std::make_shared<atune::NoteList> (atune::redetectRange (*getNotes(), *tr, lo, hi, currentKey(), currentScaleMask()));
-    commitNotes (list, true);
+    commitNotes (list, false);       // the editor pushes one undo step when Capture is armed
     return true;
 }
 
@@ -267,6 +318,20 @@ void AutoTuneLiteProcessor::snapAllNotesToScale()
     auto list = std::make_shared<atune::NoteList> (*getNotes());
     atune::snapAllToScale (*list, currentKey(), currentScaleMask());
     commitNotes (list, true);
+}
+
+void AutoTuneLiteProcessor::enterEditMode()
+{
+    if (auto* mode = apvts.getParameter ("mode"))
+        if (mode->getValue() < 0.5f)
+            mode->setValueNotifyingHost (1.0f);
+}
+
+void AutoTuneLiteProcessor::enterLiveMode()
+{
+    if (auto* mode = apvts.getParameter ("mode"))
+        if (mode->getValue() >= 0.5f)
+            mode->setValueNotifyingHost (0.0f);
 }
 
 //==============================================================================
@@ -295,6 +360,7 @@ void AutoTuneLiteProcessor::getStateInformation (juce::MemoryBlock& destData)
             e->setAttribute ("d", (double) n.detected);
             e->setAttribute ("t", (double) n.target);
             e->setAttribute ("c", n.correct ? 1 : 0);
+            e->setAttribute ("m", n.manual ? 1 : 0);
         }
 
         const std::int64_t last = tr->maxFrame();
@@ -340,6 +406,7 @@ void AutoTuneLiteProcessor::setStateInformation (const void* data, int sizeInByt
                 n.detected = (float) e->getDoubleAttribute ("d");
                 n.target   = (float) e->getDoubleAttribute ("t");
                 n.correct  = e->getIntAttribute ("c", 1) != 0;
+                n.manual   = e->getIntAttribute ("m", 0) != 0;
                 pendingEdit.notes.push_back (n);
             }
 

@@ -1,5 +1,7 @@
 #include "PianoRollComponent.h"
 
+#include <limits>
+
 namespace
 {
 constexpr float kKeyW   = 58.0f;
@@ -73,6 +75,84 @@ float PianoRollComponent::snapPitch (float midi) const
         case Snap::Free:     break;
     }
     return midi;
+}
+
+int PianoRollComponent::hitTestRightEdge (const atune::NoteList& list, juce::Point<float> p) const
+{
+    for (int i = (int) list.notes.size() - 1; i >= 0; --i)
+    {
+        const auto r = noteRect (list.notes[(size_t) i]);
+        if (r.getWidth() >= 12.0f && p.y >= r.getY() - 2.0f && p.y <= r.getBottom() + 2.0f
+            && p.x >= r.getRight() - 7.0f && p.x <= r.getRight() + 4.0f)
+            return i;
+    }
+    return -1;
+}
+
+double PianoRollComponent::gridSeconds() const
+{
+    static const double steps[] = { 0.05, 0.1, 0.25, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0 };
+    for (double s : steps) if (s * pps >= 30.0) return s;
+    return 300.0;
+}
+
+double PianoRollComponent::snapSeconds (double seconds) const
+{
+    const double g = gridSeconds();
+    return juce::jmax (0.0, std::round (seconds / g) * g);
+}
+
+std::int64_t PianoRollComponent::minNoteSamples() const
+{
+    auto tr = processor.getTrack();
+    if (tr != nullptr && tr->hop() > 0) return (std::int64_t) atune::kMinNoteFrames * tr->hop();
+    return (std::int64_t) std::llround (0.04 * sampleRate());
+}
+
+void PianoRollComponent::commitUserEdit (std::shared_ptr<const atune::NoteList> list, bool pushUndo)
+{
+    // Editing a note only changes the sound in Edit mode, so switch there automatically.
+    processor.enterEditMode();
+    processor.commitNotes (std::move (list), pushUndo);
+}
+
+void PianoRollComponent::addNoteAt (juce::Point<float> pos)
+{
+    const double sr = sampleRate();
+    const auto minLen = minNoteSamples();
+    const double startSec = snapSeconds (xToTime (pos.x));
+    const double lengthSec = juce::jlimit (0.2, 1.0, gridSeconds() * 2.0);
+
+    atune::Note n;
+    n.start    = (std::int64_t) std::llround (startSec * sr);
+    n.end      = n.start + juce::jmax (minLen, (std::int64_t) std::llround (lengthSec * sr));
+    n.target   = juce::jlimit (0.0f, 127.0f, snapPitch (yToPitch (pos.y)));
+    n.detected = n.target;
+    n.correct  = true;
+    n.manual   = true;
+
+    auto list = std::make_shared<atune::NoteList> (*processor.getNotes());
+    const int index = atune::insertNote (*list, n, minLen);
+    if (index < 0) return;
+
+    selected.clear();
+    selected.insert (list->notes[(size_t) index].start);
+    commitUserEdit (list, true);
+    repaint();
+}
+
+void PianoRollComponent::deleteSelected()
+{
+    if (selected.empty()) return;
+    auto list = std::make_shared<atune::NoteList> (*processor.getNotes());
+    const auto oldSize = list->notes.size();
+    list->notes.erase (std::remove_if (list->notes.begin(), list->notes.end(),
+                                       [this] (const atune::Note& n) { return selected.count (n.start) != 0; }),
+                       list->notes.end());
+    if (list->notes.size() == oldSize) return;
+    selected.clear();
+    commitUserEdit (list, true);
+    repaint();
 }
 
 void PianoRollComponent::zoomToFit()
@@ -164,7 +244,7 @@ void PianoRollComponent::paint (juce::Graphics& g)
             const bool sel = selected.count (n.start) != 0;
             const juce::Colour base = ! n.correct ? kNoteOff : (sel ? kNoteSel : kNoteOn);
 
-            if (n.correct && std::abs (n.target - n.detected) > 0.05f)
+            if (n.correct && ! n.manual && std::abs (n.target - n.detected) > 0.05f)
             {
                 auto ghost = r;
                 ghost.setY (pitchToY (n.detected + 0.4f));
@@ -229,13 +309,13 @@ void PianoRollComponent::paint (juce::Graphics& g)
             }
         }
 
-        // --- hint when there is nothing yet
-        if (notes->notes.empty() && (track == nullptr || track->maxFrame() < 0))
+        // --- hint when there are no notes yet
+        if (notes->notes.empty())
         {
             g.setColour (juce::Colours::white.withAlpha (0.55f));
             g.setFont (14.0f);
-            g.drawText ("Arm Capture, then press play in the host while the vocal is running (live or recorded). "
-                        "Notes appear here when the pass ends.",
+            g.drawText ("Arm Capture and press play in the host while the vocal runs. "
+                        "Or double-click here to add a note. Drag notes up/down to change pitch.",
                         area.reduced (30.0f).toNearestInt(), juce::Justification::centred, true);
         }
     }
@@ -325,7 +405,19 @@ void PianoRollComponent::mouseDown (const juce::MouseEvent& e)
 
     const bool additive = e.mods.isShiftDown() || e.mods.isCommandDown() || e.mods.isCtrlDown();
 
-    if (hit >= 0)
+    const int edge = (hit >= 0 && hitTestRightEdge (*notes, e.position) == hit) ? hit : -1;
+    if (edge >= 0)
+    {
+        const auto& en = notes->notes[(size_t) edge];
+        selected.clear();
+        selected.insert (en.start);
+        dragMode      = DragMode::resizeEnd;
+        dragStartX    = e.position.x;
+        dragNoteStart = en.start;
+        dragBase      = notes;
+        didPushUndo   = false;
+    }
+    else if (hit >= 0)
     {
         const auto start = notes->notes[(size_t) hit].start;
         if (additive)
@@ -370,7 +462,34 @@ void PianoRollComponent::mouseDrag (const juce::MouseEvent& e)
             if (selected.count (n.start) != 0)
                 n.target = juce::jlimit (0.0f, 127.0f, snapPitch (n.target + semis));
 
-        processor.commitNotes (list, false);     // published immediately, so you hear it while dragging
+        commitUserEdit (list, false);            // published immediately, so you hear it while dragging
+        repaint();
+    }
+    else if (dragMode == DragMode::resizeEnd && dragBase != nullptr)
+    {
+        if (! didPushUndo && std::abs (e.position.x - dragStartX) < 3.0f) return;
+        if (! didPushUndo)
+        {
+            processor.pushUndoSnapshot();
+            didPushUndo = true;
+        }
+
+        auto list = std::make_shared<atune::NoteList> (*dragBase);
+        int index = -1;
+        for (int i = 0; i < (int) list->notes.size(); ++i)
+            if (list->notes[(size_t) i].start == dragNoteStart) { index = i; break; }
+        if (index < 0) return;
+
+        const double sr = sampleRate();
+        const auto minLen = minNoteSamples();
+        auto& n = list->notes[(size_t) index];
+        const std::int64_t minEnd = n.start + minLen;
+        const std::int64_t maxEnd = index + 1 < (int) list->notes.size()
+                                  ? juce::jmax (minEnd, list->notes[(size_t) index + 1].start)
+                                  : std::numeric_limits<std::int64_t>::max();
+        std::int64_t newEnd = (std::int64_t) std::llround (snapSeconds (xToTime (e.position.x)) * sr);
+        n.end = juce::jlimit (minEnd, maxEnd, newEnd);
+        commitUserEdit (list, false);
         repaint();
     }
     else if (dragMode == DragMode::rubberBand)
@@ -391,6 +510,7 @@ void PianoRollComponent::mouseUp (const juce::MouseEvent&)
     }
     dragMode = DragMode::none;
     dragBase.reset();
+    dragNoteStart = 0;
     bandRect = {};
     repaint();
 }
@@ -400,12 +520,16 @@ void PianoRollComponent::mouseDoubleClick (const juce::MouseEvent& e)
     if (! rollArea().contains (e.position)) return;
     auto notes = processor.getNotes();
     const int hit = hitTest (*notes, e.position);
-    if (hit < 0) return;
+    if (hit < 0)
+    {
+        addNoteAt (e.position);
+        return;
+    }
 
     auto list = std::make_shared<atune::NoteList> (*notes);
     auto& n = list->notes[(size_t) hit];
     n.correct = ! n.correct;
-    processor.commitNotes (list, true);
+    commitUserEdit (list, true);
     repaint();
 }
 
@@ -443,7 +567,7 @@ void PianoRollComponent::editSelected (const std::function<void (atune::Note&)>&
     bool changed = false;
     for (auto& n : list->notes)
         if (selected.count (n.start) != 0) { fn (n); changed = true; }
-    if (changed) processor.commitNotes (list, true);
+    if (changed) commitUserEdit (list, true);
 }
 
 bool PianoRollComponent::keyPressed (const juce::KeyPress& key)
@@ -477,8 +601,7 @@ bool PianoRollComponent::keyPressed (const juce::KeyPress& key)
 
     if (code == juce::KeyPress::deleteKey || code == juce::KeyPress::backspaceKey)
     {
-        editSelected ([] (atune::Note& n) { n.correct = ! n.correct; });
-        repaint();
+        deleteSelected();
         return true;
     }
     return false;
@@ -494,6 +617,8 @@ void PianoRollComponent::showContextMenu (juce::Point<float> pos)
     menu.addSeparator();
     menu.addItem (4, "Split here");
     menu.addItem (5, "Merge with next note");
+    menu.addSeparator();
+    menu.addItem (6, "Delete note(s)");
 
     const auto posSamples = (std::int64_t) std::llround (xToTime (pos.x) * sampleRate());
     juce::Component::SafePointer<PianoRollComponent> safeThis (this);
@@ -529,6 +654,17 @@ void PianoRollComponent::applyMenuAction (int id, std::int64_t posSamples)
                 if (selected.count (n.start) != 0) { n.correct = ! n.correct; changed = true; }
             break;
 
+        case 6:
+        {
+            const auto oldSize = list->notes.size();
+            list->notes.erase (std::remove_if (list->notes.begin(), list->notes.end(),
+                                               [this] (const atune::Note& n) { return selected.count (n.start) != 0; }),
+                               list->notes.end());
+            changed = list->notes.size() != oldSize;
+            if (changed) selected.clear();
+            break;
+        }
+
         case 4:
             if (track != nullptr) changed = atune::splitNoteAt (*list, posSamples, *track);
             break;
@@ -547,6 +683,6 @@ void PianoRollComponent::applyMenuAction (int id, std::int64_t posSamples)
             break;
     }
 
-    if (changed) processor.commitNotes (list, true);
+    if (changed) commitUserEdit (list, true);
     repaint();
 }

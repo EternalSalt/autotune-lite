@@ -47,13 +47,22 @@ AutoTuneLiteEditor::AutoTuneLiteEditor (AutoTuneLiteProcessor& p)
     addAndMakeVisible (captureButton);
     captureButton.setClickingTogglesState (true);
     captureButton.setColour (juce::TextButton::buttonOnColourId, juce::Colour (0xffd23a3a));
-    captureButton.onClick = [this] { processor.captureArmed = captureButton.getToggleState(); };
+    captureButton.onClick = [this]
+    {
+        const bool arm = captureButton.getToggleState();
+        if (arm)
+        {
+            processor.enterLiveMode();          // Capture only runs in Live mode
+            processor.pushUndoSnapshot();       // the whole capture pass is one undo step
+        }
+        processor.captureArmed = arm;
+    };
 
     addAndMakeVisible (detectButton);
     detectButton.onClick = [this] { processor.detectAllNotes(); roll.repaint(); };
 
     addAndMakeVisible (snapAllButton);
-    snapAllButton.onClick = [this] { processor.snapAllNotesToScale(); roll.repaint(); };
+    snapAllButton.onClick = [this] { processor.enterEditMode(); processor.snapAllNotesToScale(); roll.repaint(); };
 
     addAndMakeVisible (undoButton);
     undoButton.onClick = [this] { processor.undo(); roll.repaint(); };
